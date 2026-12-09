@@ -1,6 +1,11 @@
 name: Academic citation monitor
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/academic-monitor.yml'
+      - 'academic-monitor/**'
   schedule:
     - cron: '15 11 * * *'
 permissions:
