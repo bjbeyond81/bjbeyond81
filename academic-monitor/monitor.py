@@ -1,13 +1,69 @@
 """Public academic API monitor. No paid services. Errors are not zero citations."""
-import json, os, urllib.request, urllib.parse, datetime, time
+import json, os, urllib.request, urllib.parse, urllib.error, datetime, time, re
 from pathlib import Path
 DOIS = ["10.5281/zenodo.24209866","10.5281/zenodo.24221577","10.5281/zenodo.24284935","10.5281/zenodo.24221578","10.5281/zenodo.24686385","10.5281/zenodo.24694350","10.17605/osf.io/yec62"]
 def get(url):
     req=urllib.request.Request(url,headers={"User-Agent":"BJAcademicMonitor/1.0","Accept":"application/json"})
-    with urllib.request.urlopen(req,timeout=25) as r:
-        return json.load(r)
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req,timeout=15) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 502, 503, 504) or attempt:
+                raise
+            try:
+                delay=int(e.headers.get("Retry-After","5"))
+            except ValueError:
+                delay=5
+            if delay>20:
+                raise
+            time.sleep(max(1,delay))
+def norm(value):
+    return re.sub(r"[^a-z0-9]+"," ",str(value).lower()).strip()
+def doi_norm(value):
+    return str(value or "").lower().removeprefix("https://doi.org/").removeprefix("http://doi.org/")
+def crossref_fallback(doi,title):
+    q={"query.bibliographic":title or doi,"rows":20}
+    items=get("https://api.crossref.org/works?"+urllib.parse.urlencode(q))["message"]["items"]
+    exact=[]; citing=[]
+    for item in items:
+        key=doi_norm(item.get("DOI"))
+        if key==doi_norm(doi):
+            exact.append(item)
+        if any(doi_norm(ref.get("DOI"))==doi_norm(doi) for ref in item.get("reference",[])):
+            citing.append({"doi":key,"title":item.get("title"),"authors":item.get("author",[])})
+    return {"status":"fallback_partial","citation_count":exact[0].get("is-referenced-by-count") if exact else None,"citing_works":citing,"search_candidates":len(items),"note":"Ranked title search is not exhaustive; only exact DOI reference matches count."}
+def openaire_relations(record):
+    response=record.get("response",{})
+    total=response.get("header",{}).get("total",{})
+    if isinstance(total,dict): total=total.get("$")
+    relations=[]
+    def visit(node):
+        if isinstance(node,dict):
+            for k,v in node.items():
+                if k.split(":")[-1].lower() in ("rel","relation","relationships"):
+                    relations.extend(v if isinstance(v,list) else [v])
+                else: visit(v)
+        elif isinstance(node,list):
+            for v in node: visit(v)
+    visit(response.get("results"))
+    return {"matched_records":total,"relations":relations,"note":"Relations are unclassified; not necessarily incoming citations."}
+def citation_groups(rows):
+    groups={}
+    for r in rows:
+        for item in r.get("incoming_citations",[])+r.get("citing_works",[]):
+            key=doi_norm(item.get("doi") or (item.get("externalIds") or {}).get("DOI"))
+            if not key: continue
+            family=doi_norm(item.get("concept_doi")) or key
+            g=groups.setdefault(family,{"family":family,"dois":[],"targets":[],"sources":[],"metadata":[]})
+            for field,value in (("dois",key),("targets",r["doi"]),("sources",r["source"])):
+                if value not in g[field]: g[field].append(value)
+            if item not in g["metadata"]: g["metadata"].append(item)
+    return list(groups.values())
 def run():
     rows=[]
+    titles={}
+    s2_limited=False
     for doi in DOIS:
         d=urllib.parse.quote(doi,safe="")
         oa="https://api.openalex.org/works/https://doi.org/"+doi
@@ -19,14 +75,19 @@ def run():
         for source,url in urls.items():
             row={"doi":doi,"source":source,"status":"ok","citation_count":None}
             try:
+                if source=="Semantic Scholar" and s2_limited:
+                    row.update(status="skipped_rate_limit",note="Previous request returned 429; avoid hammering service.")
+                    rows.append(row)
+                    continue
                 j=get(url)
                 if source=="OpenAlex":
                     row.update(title=j.get("display_name"),citation_count=j.get("cited_by_count"),record_id=j.get("id"))
+                    titles[doi]=j.get("display_name")
                     if row["citation_count"]:
                         q={"filter":"cites:"+j["id"].rsplit("/",1)[-1],"per-page":50}
                         if os.getenv("OPENALEX_API_KEY"): q["api_key"]=os.environ["OPENALEX_API_KEY"]
                         try:
-                            row["citing_works"]=[{"title":w.get("display_name"),"doi":w.get("doi"),"id":w.get("id")} for w in get("https://api.openalex.org/works?"+urllib.parse.urlencode(q)).get("results",[])]
+                            row["citing_works"]=[{"title":w.get("display_name"),"doi":w.get("doi"),"id":w.get("id"),"authors":[a.get("author",{}).get("display_name") for a in w.get("authorships",[])]} for w in get("https://api.openalex.org/works?"+urllib.parse.urlencode(q)).get("results",[])]
                         except Exception as e: row["citing_works_status"]=type(e).__name__
                 elif source=="Crossref":
                     m=j["message"];row.update(title=m.get("title"),citation_count=m.get("is-referenced-by-count"))
@@ -43,6 +104,8 @@ def run():
                             try:
                                 meta=get("https://api.datacite.org/dois/"+urllib.parse.quote(identifier,safe=""))["data"]["attributes"]
                                 item.update(titles=meta.get("titles"),creators=meta.get("creators"),publisher=meta.get("publisher"))
+                                versions=[doi_norm(v.get("relatedIdentifier")) for v in meta.get("relatedIdentifiers",[]) if v.get("relationType")=="IsVersionOf" and v.get("relatedIdentifierType")=="DOI"]
+                                if len(set(versions))==1: item["concept_doi"]=versions[0]
                             except Exception as e: item["metadata_error"]=type(e).__name__
                             row["incoming_citations"].append(item)
                         row["incoming_status"]="returned"
@@ -53,13 +116,22 @@ def run():
                     row.update(title=j.get("metadata",{}).get("title"),stats=j.get("stats"))
                 else:
                     row["record"]=j
+                    row.update(openaire_relations(j))
             except Exception as e:
                 row.update(status="unavailable",error=type(e).__name__,http_status=getattr(e,"code",None))
+                if source=="Semantic Scholar" and getattr(e,"code",None)==429:
+                    s2_limited=True
+                if source=="Crossref" and getattr(e,"code",None)==404:
+                    try: row.update(crossref_fallback(doi,titles.get(doi)))
+                    except Exception as fallback: row["fallback_error"]=type(fallback).__name__
             rows.append(row);time.sleep(1.2)
-    result={"checked_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"note":"Counts are provider-specific, not additive. Independence requires manual review; null means unknown. Concept/version DOIs may overlap.","results":rows}
+    result={"checked_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"note":"Counts are provider-specific, not additive. Independence requires manual review; null means unknown. Concept/version DOIs may overlap.","results":rows,"citation_groups":citation_groups(rows)}
     Path("academic-report.json").write_text(json.dumps(result,ensure_ascii=False,indent=2))
     lines=["# Academic citation monitor",result["checked_at"],result["note"],"","| DOI | Source | Status | Citation count |","|---|---|---|---|"]
     for r in rows:
         lines.append("| {} | {} | {} | {} |".format(r["doi"],r["source"],r["status"],r["citation_count"] if r["citation_count"] is not None else "Unknown"))
+    lines.extend(["","## Citing publication groups (verified DOI / explicit IsVersionOf only)","","| Group DOI | Citing DOI versions | Sources |","|---|---|---|"])
+    for g in result["citation_groups"]:
+        lines.append("| {} | {} | {} |".format(g["family"],", ".join(g["dois"]),", ".join(g["sources"])))
     Path("academic-report.md").write_text("\n".join(lines)+"\n")
 if __name__=="__main__":run()
