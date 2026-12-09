@@ -1,0 +1,32 @@
+name: Academic citation monitor
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 11 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: academic-citation-monitor
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Query academic APIs
+        env:
+          OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}
+        run: python academic-monitor/monitor.py
+      - name: Show report in run summary
+        run: cat academic-report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: academic-report
+          path: |
+            academic-report.json
+            academic-report.md
+          retention-days: 30
