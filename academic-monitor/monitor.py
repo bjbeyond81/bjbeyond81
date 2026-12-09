@@ -53,6 +53,8 @@ def citation_groups(rows):
     for r in rows:
         for item in r.get("incoming_citations",[])+r.get("citing_works",[]):
             key=doi_norm(item.get("doi") or (item.get("externalIds") or {}).get("DOI"))
+            if not key and r["source"]=="Semantic Scholar" and item.get("paperId"):
+                key="s2:"+item["paperId"]
             if not key: continue
             family=doi_norm(item.get("concept_doi")) or key
             g=groups.setdefault(family,{"family":family,"dois":[],"targets":[],"sources":[],"metadata":[]})
@@ -61,7 +63,7 @@ def citation_groups(rows):
             if item not in g["metadata"]: g["metadata"].append(item)
     return list(groups.values())
 def semantic_batch():
-    params=urllib.parse.urlencode({"fields":"title,externalIds,authors,citationCount,citations.title,citations.externalIds,citations.authors,citations.paperId"})
+    params=urllib.parse.urlencode({"fields":"paperId,title,externalIds,authors,citationCount"})
     headers={"User-Agent":"BJAcademicMonitor/1.1","Accept":"application/json","Content-Type":"application/json"}
     if os.getenv("SEMANTIC_SCHOLAR_API_KEY"):
         headers["x-api-key"]=os.environ["SEMANTIC_SCHOLAR_API_KEY"]
@@ -76,13 +78,42 @@ def semantic_batch():
             return dict(zip(DOIS,data)),None
         except urllib.error.HTTPError as e:
             if e.code not in (429,502,503,504) or attempt==2:
-                return {},{"error":type(e).__name__,"http_status":e.code}
+                return {},{"error":type(e).__name__,"http_status":e.code,"response_detail":e.read(1024).decode("utf-8","replace") if not os.getenv("SEMANTIC_SCHOLAR_API_KEY") else "redacted"}
             try: delay=int(e.headers.get("Retry-After",str(10*2**attempt)))
             except ValueError: delay=10*2**attempt
             if delay>60: return {},{"error":"Retry-After exceeds budget","http_status":e.code}
             time.sleep(max(1,delay))
         except Exception as e:
             return {},{"error":type(e).__name__}
+def semantic_citations(paper):
+    if paper.get("citationCount")==0:
+        return [],"complete"
+    if not paper.get("paperId"):
+        return [],"unknown_missing_paper_id"
+    if paper.get("citationCount") is None:
+        return [],"unknown_missing_count"
+    headers={"User-Agent":"BJAcademicMonitor/1.2","Accept":"application/json"}
+    if os.getenv("SEMANTIC_SCHOLAR_API_KEY"):
+        headers["x-api-key"]=os.environ["SEMANTIC_SCHOLAR_API_KEY"]
+    items=[]; offset=0
+    for _ in range(5):
+        time.sleep(2)
+        q=urllib.parse.urlencode({"fields":"title,externalIds,authors,url","limit":100,"offset":offset})
+        url="https://api.semanticscholar.org/graph/v1/paper/"+urllib.parse.quote(paper["paperId"],safe="")+"/citations?"+q
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=15) as response:
+                page=json.load(response)
+            if not isinstance(page.get("data"),list):
+                return items,"invalid_response"
+            items.extend(x["citingPaper"] for x in page["data"] if isinstance(x.get("citingPaper"),dict))
+            if page.get("next") is None:
+                return items,"complete" if len(items)>=paper["citationCount"] else "partial_count_mismatch"
+            offset=int(page["next"])
+        except urllib.error.HTTPError as e:
+            return items,"http_"+str(e.code)
+        except Exception as e:
+            return items,type(e).__name__
+    return items,"partial_page_limit"
 def run():
     rows=[]
     titles={}
@@ -141,7 +172,8 @@ def run():
                         row["incoming_status"]="returned"
                     row["incoming_ids_count"]=len(row["incoming_citations"])
                 elif source=="Semantic Scholar":
-                    row.update(title=j.get("title"),citation_count=j.get("citationCount"),citing_works=j.get("citations",[]))
+                    row.update(title=j.get("title"),citation_count=j.get("citationCount"),record_id=j.get("paperId"))
+                    row["citing_works"],row["citing_works_status"]=semantic_citations(j)
                 elif source=="Zenodo":
                     row.update(title=j.get("metadata",{}).get("title"),stats=j.get("stats"))
                 else:
