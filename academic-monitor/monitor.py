@@ -32,6 +32,21 @@ def run():
                     m=j["message"];row.update(title=m.get("title"),citation_count=m.get("is-referenced-by-count"))
                 elif source=="DataCite":
                     a=j["data"]["attributes"];row.update(title=a.get("titles"),citation_count=a.get("citationCount"),related_identifiers=a.get("relatedIdentifiers",[]))
+                    row["incoming_citations"]=[]
+                    links=j["data"].get("relationships",{}).get("citations",{}).get("data")
+                    if links is None:
+                        row["incoming_status"]="not returned"
+                    else:
+                        for link in links:
+                            identifier=link.get("id","")
+                            item={"doi":identifier}
+                            try:
+                                meta=get("https://api.datacite.org/dois/"+urllib.parse.quote(identifier,safe=""))["data"]["attributes"]
+                                item.update(titles=meta.get("titles"),creators=meta.get("creators"),publisher=meta.get("publisher"))
+                            except Exception as e: item["metadata_error"]=type(e).__name__
+                            row["incoming_citations"].append(item)
+                        row["incoming_status"]="returned"
+                    row["incoming_ids_count"]=len(row["incoming_citations"])
                 elif source=="Semantic Scholar":
                     row.update(title=j.get("title"),citation_count=j.get("citationCount"),citing_works=j.get("citations",[]))
                 elif source=="Zenodo":
