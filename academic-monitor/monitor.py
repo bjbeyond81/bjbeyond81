@@ -60,10 +60,33 @@ def citation_groups(rows):
                 if value not in g[field]: g[field].append(value)
             if item not in g["metadata"]: g["metadata"].append(item)
     return list(groups.values())
+def semantic_batch():
+    params=urllib.parse.urlencode({"fields":"title,externalIds,authors,citationCount,citations.title,citations.externalIds,citations.authors,citations.paperId"})
+    headers={"User-Agent":"BJAcademicMonitor/1.1","Accept":"application/json","Content-Type":"application/json"}
+    if os.getenv("SEMANTIC_SCHOLAR_API_KEY"):
+        headers["x-api-key"]=os.environ["SEMANTIC_SCHOLAR_API_KEY"]
+    body=json.dumps({"ids":["DOI:"+doi for doi in DOIS]}).encode()
+    req=urllib.request.Request("https://api.semanticscholar.org/graph/v1/paper/batch?"+params,data=body,headers=headers,method="POST")
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req,timeout=25) as response:
+                data=json.load(response)
+            if not isinstance(data,list) or len(data)!=len(DOIS):
+                raise ValueError("Unexpected batch response")
+            return dict(zip(DOIS,data)),None
+        except urllib.error.HTTPError as e:
+            if e.code not in (429,502,503,504) or attempt==2:
+                return {},{"error":type(e).__name__,"http_status":e.code}
+            try: delay=int(e.headers.get("Retry-After",str(10*2**attempt)))
+            except ValueError: delay=10*2**attempt
+            if delay>60: return {},{"error":"Retry-After exceeds budget","http_status":e.code}
+            time.sleep(max(1,delay))
+        except Exception as e:
+            return {},{"error":type(e).__name__}
 def run():
     rows=[]
     titles={}
-    s2_limited=False
+    batch,batch_error=semantic_batch()
     for doi in DOIS:
         d=urllib.parse.quote(doi,safe="")
         oa="https://api.openalex.org/works/https://doi.org/"+doi
@@ -75,11 +98,18 @@ def run():
         for source,url in urls.items():
             row={"doi":doi,"source":source,"status":"ok","citation_count":None}
             try:
-                if source=="Semantic Scholar" and s2_limited:
-                    row.update(status="skipped_rate_limit",note="Previous request returned 429; avoid hammering service.")
-                    rows.append(row)
-                    continue
-                j=get(url)
+                if source=="Semantic Scholar":
+                    if batch_error:
+                        row.update(status="unavailable",**batch_error)
+                        rows.append(row)
+                        continue
+                    j=batch.get(doi)
+                    if j is None:
+                        row.update(status="not_indexed",note="DOI not returned by Semantic Scholar; count unknown.")
+                        rows.append(row)
+                        continue
+                else:
+                    j=get(url)
                 if source=="OpenAlex":
                     row.update(title=j.get("display_name"),citation_count=j.get("cited_by_count"),record_id=j.get("id"))
                     titles[doi]=j.get("display_name")
@@ -119,8 +149,6 @@ def run():
                     row.update(openaire_relations(j))
             except Exception as e:
                 row.update(status="unavailable",error=type(e).__name__,http_status=getattr(e,"code",None))
-                if source=="Semantic Scholar" and getattr(e,"code",None)==429:
-                    s2_limited=True
                 if source=="Crossref" and getattr(e,"code",None)==404:
                     try: row.update(crossref_fallback(doi,titles.get(doi)))
                     except Exception as fallback: row["fallback_error"]=type(fallback).__name__
